@@ -3,15 +3,22 @@ import type { Plugin } from 'obsidian';
 import type { Settings } from './stores';
 import { configurationError, errorMessage, progressLabel, providerNames } from './presentation';
 import type { Progress, SyncReport } from './presentation';
+import type { PlanItem, Result } from './core';
 
 export interface SyncHost {
-  config: Settings; busy: boolean; operation: 'sync' | 'test' | null;
+  app: App;
+  config: Settings; busy: boolean; operation: 'sync' | 'test' | 'preview' | null;
+  history: SyncReport[];
   report?: SyncReport; progress?: Progress;
   subscribe(listener: () => void): () => void;
   saveSettings(settings: Settings): Promise<void>;
   sync(manual?: boolean): Promise<void>;
   testConnection(settings?: Settings): Promise<string>;
   openCopies(): void;
+  cancel(): void;
+  togglePause(): Promise<void>;
+  preview(): Promise<{ items: PlanItem[]; result: Result }>;
+  restoreCopy(file: TFile): Promise<string>;
 }
 
 function button(parent: HTMLElement, text: string, action: () => void, primary = false): HTMLButtonElement {
@@ -35,7 +42,7 @@ export function renderDashboard(el: HTMLElement, host: SyncHost, configure: () =
   const badge = hero.createDiv({ cls: 'tri-sync-badge', text: busy ? '处理中' : !configured ? '待配置' : needsAttention ? '需要查看' : '已配置' });
   if (needsAttention && !busy) badge.addClass('tri-sync-warning');
   const card = el.createDiv({ cls: 'tri-sync-status', attr: { role: 'status', 'aria-live': 'polite' } });
-  const title = busy ? (host.operation === 'test' ? '正在测试连接' : '正在同步笔记') : !configured ? '先连接你的存储服务' : report?.error ? '上次同步未完成' : report?.result ? '上次同步已完成' : '准备好开始同步';
+  const title = busy ? (host.operation === 'test' ? '正在测试连接' : host.operation === 'preview' ? '正在预览变化' : '正在处理笔记') : !configured ? '先连接你的存储服务' : report?.error ? '上次同步未完成' : report?.result ? '上次同步已完成' : '准备好开始同步';
   card.createDiv({ text: title, cls: 'tri-sync-status-title' });
   const subtitle = busy ? progressLabel(host.progress) : !configured ? '只需配置一次。其他设备填写相同的服务和文件夹。' : report?.error ?? (report ? new Date(report.at).toLocaleString() : '首次同步前，建议先测试连接。');
   card.createDiv({ text: subtitle, cls: 'tri-sync-muted' });
@@ -53,7 +60,9 @@ export function renderDashboard(el: HTMLElement, host: SyncHost, configure: () =
   if (configured) {
     button(actions, '连接设置', configure).disabled = busy;
     button(actions, '测试连接', () => { void host.testConnection().then(message => new Notice(message)).catch(error => new Notice(errorMessage(error, host.config))); }).disabled = busy;
+    button(actions, '同步前预览', () => new PreviewModal(host).open()).disabled = busy;
   }
+  if (busy && (host.operation === 'sync' || host.operation === 'preview')) button(actions, '停止当前任务', () => host.cancel());
   if (report?.result) {
     const stats = el.createDiv({ cls: 'tri-sync-stats', attr: { 'aria-label': '上次同步统计' } });
     for (const [label, value] of [['上传', report.result.uploaded], ['下载', report.result.downloaded], ['冲突副本', report.result.conflicts], ['已跳过', report.result.skipped]]) {
@@ -72,8 +81,19 @@ export function renderDashboard(el: HTMLElement, host: SyncHost, configure: () =
   const connection = el.createDiv({ cls: 'tri-sync-connection' });
   const meta = connection.createDiv();
   meta.createDiv({ text: configured ? providerNames[host.config.provider] : '尚未连接', cls: 'tri-sync-label' });
-  meta.createDiv({ text: host.config.auto ? `每 ${Math.round(host.config.interval / 60)} 分钟自动同步 · 应用运行时` : '自动同步已关闭 · 手动同步', cls: 'tri-sync-muted' });
+  meta.createDiv({ text: host.config.paused ? '自动同步已暂停 · 仍可手动同步' : host.config.auto ? `每 ${Math.round(host.config.interval / 60)} 分钟自动同步 · 应用运行时` : '自动同步已关闭 · 手动同步', cls: 'tri-sync-muted' });
   button(connection, '查看备份与副本', () => host.openCopies());
+  if (host.config.auto) button(connection, host.config.paused ? '恢复自动同步' : '暂停自动同步', () => { void host.togglePause().catch(e => new Notice(errorMessage(e, host.config))); }).disabled = busy;
+  if (host.config.exclude?.trim()) el.createDiv({ cls: 'tri-sync-footnote', text: '已启用排除规则；被排除的文件不会上传或下载。' });
+  if (host.history.length) {
+    const history = el.createEl('details', { cls: 'tri-sync-details' });
+    history.createEl('summary', { text: '最近同步记录' });
+    for (const entry of host.history) {
+      const row = history.createDiv({ cls: 'tri-sync-issue' });
+      row.createDiv({ text: new Date(entry.at).toLocaleString() });
+      row.createDiv({ cls: 'tri-sync-muted', text: entry.error ?? `上传 ${entry.result?.uploaded ?? 0} · 下载 ${entry.result?.downloaded ?? 0} · 冲突 ${entry.result?.conflicts ?? 0} · 跳过 ${entry.result?.skipped ?? 0}` });
+    }
+  }
   const note = el.createDiv({ cls: 'tri-sync-footnote' });
   setIcon(note.createSpan(), 'shield-check');
   note.createSpan({ text: '覆盖前保留备份；删除不会传到其他设备。' });
@@ -159,10 +179,16 @@ export class ConnectionModal extends Modal {
       select.addOptions(options).setValue(String(d.interval)).onChange(v => { if (!this.pending) d.interval = Number(v); });
     });
     new Setting(advanced).setName('单文件上限（MB）').setDesc('超过上限会跳过，可在同步结果中查看。').addText(t => t.setValue(String(d.maxMB)).onChange(v => { if (!this.pending) d.maxMB = Number(v); }));
+    const exclusion = advanced.createDiv({ cls: 'tri-sync-exclusions' });
+    exclusion.createEl('label', { text: '排除文件与文件夹', attr: { for: 'tri-sync-exclude' } });
+    exclusion.createEl('p', { cls: 'tri-sync-muted', text: '每行一条：文件夹路径、完整文件路径或 *.扩展名。对上传和下载均有效，仅保存在本机。' });
+    const input = exclusion.createEl('textarea', { attr: { id: 'tri-sync-exclude', rows: '4', placeholder: '私人笔记/\n附件/大视频/\n*.mp4' } });
+    input.value = d.exclude ?? '';
+    input.addEventListener('input', () => { if (!this.pending) d.exclude = input.value; });
   }
   private lock(value: boolean) {
     this.pending = value; this.testButton.disabled = value; this.saveButton.disabled = value;
-    for (const el of Array.from(this.fields.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('input, select, button'))) el.disabled = value;
+    for (const el of Array.from(this.fields.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement | HTMLTextAreaElement>('input, select, button, textarea'))) el.disabled = value;
   }
   private async test() {
     const error = configurationError(this.draft); if (error) { this.message.setText(error); return; }
@@ -182,14 +208,54 @@ export class ConnectionModal extends Modal {
 }
 
 export class CopiesModal extends FuzzySuggestModal<TFile> {
-  constructor(app: App) { super(app); this.setPlaceholder('搜索备份、冲突副本或待替换附件…'); }
+  constructor(app: App, private host: SyncHost) { super(app); this.setPlaceholder('搜索备份、冲突副本或待替换附件…'); }
   getItems() { return this.app.vault.getFiles().filter(file => file.path.startsWith('_TriSync/')).sort((a, b) => b.stat.mtime - a.stat.mtime); }
   getItemText(file: TFile) {
     const parts = file.path.split('/');
     const labels: Record<string, string> = { backups: '备份', conflicts: '冲突', incoming: '待替换附件' };
     return `[${labels[parts[1]] ?? '副本'}] ${parts.slice(3).join('/')} · ${new Date(file.stat.mtime).toLocaleString()}`;
   }
-  onChooseItem(file: TFile) { void this.app.workspace.getLeaf(false).openFile(file); }
+  onChooseItem(file: TFile) { new RecoveryModal(this.app, this.host, file).open(); }
+}
+
+class RecoveryModal extends Modal {
+  constructor(app: App, private host: SyncHost, private file: TFile) { super(app); }
+  onOpen() {
+    this.modalEl.addClass('tri-sync-modal'); this.setTitle('恢复备份与副本');
+    this.contentEl.createEl('p', { text: this.file.path.split('/').slice(3).join('/') });
+    this.contentEl.createEl('p', { cls: 'tri-sync-muted', text: '恢复后将在原文件夹生成带“恢复”标记的新文件。当前文件与备份都会保留；新文件会参与后续同步。' });
+    const feedback = this.contentEl.createDiv({ cls: 'tri-sync-feedback' });
+    const actions = this.contentEl.createDiv({ cls: 'tri-sync-actions' });
+    button(actions, '查看副本', () => { void this.app.workspace.getLeaf(false).openFile(this.file); this.close(); });
+    const restore = button(actions, '恢复为新文件', () => {
+      restore.disabled = true;
+      void this.host.restoreCopy(this.file).then(path => { new Notice(`已恢复：${path}`); this.close(); }).catch(e => { feedback.setText(errorMessage(e, this.host.config)); restore.disabled = false; });
+    }, true);
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class PreviewModal extends Modal {
+  constructor(private host: SyncHost) { super(host.app); }
+  onOpen() {
+    this.modalEl.addClass('tri-sync-modal'); this.setTitle('同步前预览');
+    const feedback = this.contentEl.createDiv({ cls: 'tri-sync-feedback', text: '正在读取变化…', attr: { role: 'status' } });
+    button(this.contentEl, '停止预览', () => this.host.cancel());
+    void this.host.preview().then(({ items, result }) => {
+      this.contentEl.empty();
+      this.contentEl.createEl('p', { cls: 'tri-sync-muted', text: '本次预览没有写入文件。结果为读取时的估计，附件替换、大小限制与编辑状态以实际同步为准。新同步目录请先测试连接。' });
+      this.contentEl.createDiv({ cls: 'tri-sync-status', text: `预计上传 ${result.uploaded} · 下载 ${result.downloaded} · 冲突 ${result.conflicts} · 跳过 ${result.skipped}` });
+      const list = this.contentEl.createDiv({ cls: 'tri-sync-plan' });
+      if (!items.length) list.createDiv({ text: '没有待同步的变化。' });
+      for (const item of items.slice(0, 200)) { const row = list.createDiv({ cls: 'tri-sync-plan-row' }); row.createSpan({ text: item.action, cls: 'tri-sync-badge' }); row.createSpan({ text: item.path }); }
+      for (const issue of result.issues ?? []) list.createDiv({ cls: 'tri-sync-muted', text: `${issue.path}：${issue.reason}` });
+      if (items.length > 200) list.createDiv({ text: `仅展示前 200 项，共 ${items.length} 项变化。` });
+      const actions = this.contentEl.createDiv({ cls: 'tri-sync-actions' });
+      button(actions, '开始同步', () => { this.close(); void this.host.sync(); }, true);
+      button(actions, '关闭', () => this.close());
+    }).catch(e => feedback.setText(errorMessage(e, this.host.config)));
+  }
+  onClose() { this.contentEl.empty(); }
 }
 
 export class SyncSettings extends PluginSettingTab {

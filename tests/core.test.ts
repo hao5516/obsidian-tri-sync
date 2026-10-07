@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { encode, hash, heads, Local, parseRevision, revision, safePath, State, Store, synchronize } from '../src/core';
+import { encode, excluded, hash, heads, Local, parseRevision, revision, safePath, State, Store, synchronize } from '../src/core';
+import type { PlanItem } from '../src/core';
+import { restoreNewCopy } from '../src/recovery';
 class MemoryStore implements Store {
   files=new Map<string,Uint8Array>(); failRevision=false;
   async init() {}
@@ -22,6 +24,63 @@ class MemoryLocal implements Local {
   value(){return new TextDecoder().decode(this.files.get('笔记.md'));}
 }
 const run=(s:Store,l:MemoryLocal,max=1024*1024)=>synchronize(s,l,l.state,async()=>{},max);
+test('恢复附件为新文件，保留原文件并避开名称冲突',async()=>{
+ const local=new MemoryLocal();const original=Uint8Array.from([0,255,7]);const incoming=Uint8Array.from([3,0,128]);
+ local.files.set('附件/a.png',original);const source=`_TriSync/incoming/${hash(incoming)}/附件/a.png`;const now=new Date('2026-10-07T12:00:00Z');
+ const first=await restoreNewCopy(local,source,incoming,now);const second=await restoreNewCopy(local,source,incoming,now);
+ assert.notEqual(first,second);assert.ok(first.startsWith('附件/a（恢复 '));assert.ok(second.endsWith('-1）.png'));
+ assert.deepEqual(local.files.get('附件/a.png'),original);assert.deepEqual(local.files.get(first),incoming);assert.deepEqual(local.files.get(second),incoming);
+});
+test('恢复时出现并发创建，原文件不覆盖，自动使用另一名称',async()=>{
+ const local=new MemoryLocal();const replace=local.replace.bind(local);let raced=false;let racingPath='';
+ local.replace=async(path,bytes,expected)=>{if(!raced){raced=true;racingPath=path;local.files.set(path,encode('editing'));return false;}return replace(path,bytes,expected);};
+ const restored=await restoreNewCopy(local,`_TriSync/backups/${hash(encode('old'))}/a.md`,encode('old'));
+ assert.notEqual(restored,racingPath);assert.deepEqual(local.files.get(racingPath),encode('editing'));assert.deepEqual(local.files.get(restored),encode('old'));
+});
+test('恢复拒绝路径穿越、普通笔记和隐藏配置目录',async()=>{
+ const local=new MemoryLocal();const prefix=`_TriSync/backups/${hash(encode('x'))}/`;
+ for(const source of ['a.md',prefix+'../a.md',prefix+'.obsidian/data.json',prefix+'_TriSync/a.md']) await assert.rejects(restoreNewCopy(local,source,encode('x')),/有效/);
+ assert.equal(local.files.size,0);
+});
+test('排除规则匹配目录、精确路径和扩展名，不误排同前缀目录',()=>{
+ const rules=' 私人/\n附件\\视频\n*.MP4\n项目/秘密.md';
+ for(const path of ['私人/a.md','私人','附件/视频/a.png','其他/Movie.mp4','项目/秘密.md']) assert.ok(excluded(path,rules),path);
+ for(const path of ['私人资料/a.md','项目/秘密.md.bak','其他/mp4.md']) assert.equal(excluded(path,rules),false,path);
+});
+test('排除同时阻止远端下载与本地上传，保持基线不变',async()=>{
+ const s=new MemoryStore(),a=new MemoryLocal(),b=new MemoryLocal();
+ a.files.set('私人/远端.md',encode('remote'));await run(s,a);
+ b.files.set('私人/本机.md',encode('local'));const before=s.files.size;
+ const result=await synchronize(s,b,b.state,async()=>{},1024,()=>{},()=>{},{exclude:'私人/'});
+ assert.equal(result.uploaded,0);assert.equal(result.downloaded,0);assert.equal(s.files.size,before);assert.deepEqual(b.state,{});
+ assert.equal(b.files.has('私人/远端.md'),false);
+ await run(s,b);assert.equal(b.files.has('私人/远端.md'),true);
+});
+test('预览模拟并发冲突但不初始化目录、写入远端、保存基线或生成副本',async()=>{
+ const s=new MemoryStore(),a=new MemoryLocal('remote'),b=new MemoryLocal('local');await run(s,a);
+ const before=JSON.stringify([...s.files]);const baseline=JSON.stringify(b.state);
+ s.init=async()=>{throw Error('preview initialized');};s.put=async()=>{throw Error('preview wrote');};
+ b.replace=async()=>{throw Error('preview replaced');};b.preserve=async()=>{throw Error('preview preserved');};
+ const items:PlanItem[]=[];
+ const result=await synchronize(s,b,b.state,async()=>{throw Error('preview saved');},1024,()=>{},()=>{},{preview:true,plan:items});
+ assert.equal(result.uploaded,1);assert.equal(result.conflicts,1);assert.ok(items.some(i=>i.action==='上传'));assert.ok(items.some(i=>i.action==='冲突副本'));
+ assert.equal(JSON.stringify([...s.files]),before);assert.equal(JSON.stringify(b.state),baseline);assert.equal(b.value(),'local');
+});
+test('预览上传和下载数量与随后实际同步一致，预览不读取内容对象',async()=>{
+ const s=new MemoryStore(),a=new MemoryLocal('remote'),b=new MemoryLocal();await run(s,a);b.files.set('新增.md',encode('new'));
+ const get=s.get.bind(s);s.get=async key=>{assert.ok(key.startsWith('r-'));return get(key);};
+ const preview=await synchronize(s,b,b.state,async()=>{},1024,()=>{},()=>{},{preview:true});
+ assert.equal(b.files.has('笔记.md'),false);assert.deepEqual(b.state,{});s.get=get;
+ const actual=await run(s,b);assert.equal(preview.uploaded,actual.uploaded);assert.equal(preview.downloaded,actual.downloaded);
+});
+test('下载请求后停止任务，当前文件与基线保持原状，重试可以完成',async()=>{
+ const s=new MemoryStore(),a=new MemoryLocal('v1'),b=new MemoryLocal();await run(s,a);await run(s,b);
+ a.files.set('笔记.md',encode('v2'));await run(s,a);const baseline=JSON.stringify(b.state);let cancelled=false;
+ const get=s.get.bind(s);s.get=async key=>{const bytes=await get(key);if(key.startsWith('b-'))cancelled=true;return bytes;};
+ await assert.rejects(synchronize(s,b,b.state,async()=>{},1024,()=>{if(cancelled)throw Error('cancelled');}),/cancelled/);
+ assert.equal(b.value(),'v1');assert.equal(JSON.stringify(b.state),baseline);assert.equal(b.copies.size,0);
+ s.get=get;await run(s,b);assert.equal(b.value(),'v2');
+});
 test('三端首次上传、下载和增量更新',async()=>{
  const s=new MemoryStore(),a=new MemoryLocal('v1'),b=new MemoryLocal(),c=new MemoryLocal();
  assert.equal((await run(s,a)).uploaded,1);await run(s,b);await run(s,c);

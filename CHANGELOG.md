@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-10-07
+
+- Add a read-only metadata preview of pending uploads, downloads and conflicts; no directory creation, remote/local writes or baseline updates.
+- Add per-device exclusion rules for folders, exact files and file extensions, applied to uploads and downloads.
+- Persist automatic-sync pause and provide cooperative cancellation after the current request; completed work remains resumable.
+- Restore backups, conflict copies and incoming attachments into a new timestamped file, preserving current content and avoiding name collisions and concurrent overwrites.
+- Retain the latest 20 sync reports per connection across restarts.
+- Preserve existing configuration, baseline identity and the three-service interface; retain theme-aware mobile layouts.
+- Validation: official lint, TypeScript/build, 33 automated tests and browser UI smoke checks. Real cloud accounts and physical mobile devices remain unverified.
+
 ## 0.2.0 — 2026-09-28
 
 - Replace the one-click ribbon with a responsive sync dashboard; retain the immediate sync command.

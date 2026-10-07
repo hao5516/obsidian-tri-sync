@@ -1,10 +1,19 @@
-# Tri Sync 三端同步 — 0.2.0
+# Tri Sync 三端同步 — 0.3.0
 
 Sync notes through WebDAV, S3-compatible storage, or Baidu Netdisk, with conflict copies and local backups. The interface currently uses Chinese. This community plugin is not affiliated with Obsidian Sync.
 
 Available in the [Obsidian Community directory](https://community.obsidian.md/plugins/tri-sync). New releases are checked by the directory before being offered as updates. Real cloud-account integration and physical mobile-device testing remain outstanding.
 
-## 0.2.0：更清楚的同步界面
+## 0.3.0：更实用的同步工具
+
+- **同步前预览**：先查看预计上传、下载、冲突和跳过的文件，再决定是否开始。预览只读取版本元数据，不创建目录、上传、下载正文、生成备份或修改同步基线；新目录请先测试连接。结果是估计，实际同步仍检查内容校验、大小和编辑状态。
+- **排除规则**：在连接设置的高级选项中，每行填写一个文件夹、完整文件路径或 `*.mp4` 等扩展名；同时阻止上传和下载。规则仅保存在本机，其他设备需要分别设置。已上传内容不会因此删除。
+- **暂停与停止**：可以暂停自动同步并跨重启保留，手动同步仍可用；进行中的同步或预览可停止，当前请求结束后生效，已完成操作不会回滚。
+- **恢复为新文件**：搜索备份、冲突或待替换附件，选择「恢复为新文件」，在原目录创建带时间标记的新文件；保留当前文件和原副本，重名时自动编号。恢复的新文件会参与后续同步。
+- **最近同步记录**：每个连接保存最近 20 次实际同步结果，包括失败或停止原因，重启后仍可查看；预览不计入记录。
+- 保持原有连接配置和同步基线，无需重新配置。
+
+## 同步界面
 
 - 点击侧边栏云朵图标，打开同步面板；立即同步、连接设置、测试连接都在这里。
 - 实时显示连接、读取历史和检查文件的进度；保存上次结果，重启后仍可查看。
@@ -56,7 +65,7 @@ License: [MIT](LICENSE), copyright 2026 hao5516. Bundled dependencies: `@noble/h
 5. 在内容最完整的设备上点击「测试连接」，再点「立即同步」。完成后在其他设备分别执行同步。
 6. 验证后可开启自动同步，默认间隔 300 秒，最短 60 秒。
 
-手机也可以从社区插件目录安装。若选择手动安装，需要系统文件管理或电脑协助来访问插件目录。不要把桌面端的 `data.json` 复制给其他设备，其中包含凭据、本机同步基线和最近一次同步结果。
+手机也可以从社区插件目录安装。若选择手动安装，需要系统文件管理或电脑协助来访问插件目录。不要把桌面端的 `data.json` 复制给其他设备，其中包含凭据、本机同步基线、排除规则、暂停状态和最近同步记录。
 
 ## WebDAV 配置示例
 

@@ -33,15 +33,22 @@ export function heads(revisions: Revision[]): Revision[] {
 }
 export interface SyncIssue { path: string; reason: string; }
 export interface Result { uploaded: number; downloaded: number; conflicts: number; skipped: number; issues?: SyncIssue[]; }
+export interface PlanItem { path: string; action: '上传' | '下载' | '冲突副本' | '跳过'; }
+export interface SyncOptions { exclude?: string; preview?: boolean; plan?: PlanItem[]; }
+export function excluded(path: string, rules = ''): boolean {
+  const target = path.normalize('NFC').toLowerCase();
+  return rules.split('\n').map(r => r.trim().replace(/\\/g, '/').replace(/\/$/, '').normalize('NFC').toLowerCase()).filter(Boolean).some(r =>
+    r.startsWith('*.') ? target.endsWith(r.slice(1)) : target === r || target.startsWith(r + '/'));
+}
 
 // Append-only revisions avoid a shared mutable index and last-writer-wins data loss.
 // A revision is published only after its content object is durable.
-export async function synchronize(store: Store, local: Local, state: State, save: () => Promise<void>, maxBytes: number, checkActive: () => void = () => {}, onProgress: (progress: Progress) => void = () => {}): Promise<Result> {
+export async function synchronize(store: Store, local: Local, state: State, save: () => Promise<void>, maxBytes: number, checkActive: () => void = () => {}, onProgress: (progress: Progress) => void = () => {}, options: SyncOptions = {}): Promise<Result> {
   const result: Result = { uploaded: 0, downloaded: 0, conflicts: 0, skipped: 0, issues: [] };
   const issue = (path: string, reason: string) => { if (result.issues!.length < 100) result.issues!.push({ path, reason }); };
   checkActive();
   onProgress({ phase: 'connecting', current: 0, total: 0 });
-  await store.init();
+  if (!options.preview) await store.init();
   checkActive();
   const keys = await store.list();
   checkActive();
@@ -61,7 +68,7 @@ export async function synchronize(store: Store, local: Local, state: State, save
   for (const r of all.values()) for (const parent of r.parents) {
     if (!all.has(parent) || all.get(parent)!.path !== r.path) throw new Error('远端历史不完整，请重试；不要手动删除远端同步文件');
   }
-  const paths = [...new Set([...(await local.list()), ...groups.keys()])].sort();
+  const paths = [...new Set([...(await local.list()), ...groups.keys()])].filter(p => !excluded(p, options.exclude)).sort();
   const folded = new Set<string>();
   for (const path of paths) {
     const key = path.normalize('NFC').toLowerCase();
@@ -91,30 +98,36 @@ export async function synchronize(store: Store, local: Local, state: State, save
     let current = heads(group);
     if (bytes && digest && digest !== baseline?.hash && (baseline || !current.some(r => r.hash === digest))) {
       const r = revision(path, digest, baseline?.heads ?? []);
-      await store.put(`b-${digest}`, bytes);
+      if (!options.preview) await store.put(`b-${digest}`, bytes);
       checkActive();
-      await store.put(`r-${r.id}.json`, encode(JSON.stringify(r)));
+      if (!options.preview) await store.put(`r-${r.id}.json`, encode(JSON.stringify(r)));
       checkActive();
       group.push(r); all.set(r.id, r); current = heads(group); result.uploaded++;
+      options.plan?.push({ path, action: '上传' });
     }
     if (!current.length) continue;
     const winner = current[current.length - 1];
     // Every competing content survives as a deterministic, visible conflict copy.
     for (const alternate of current.filter(r => r.hash !== winner.hash)) {
-      await local.preserve(`_TriSync/conflicts/${alternate.id}/${path}`, await getBlob(alternate.hash));
+      if (!options.preview) await local.preserve(`_TriSync/conflicts/${alternate.id}/${path}`, await getBlob(alternate.hash));
+      options.plan?.push({ path, action: '冲突副本' });
       result.conflicts++;
-      issue(path, '存在不同版本，已保留冲突副本');
+      issue(path, options.preview ? '存在不同版本，同步时将保留冲突副本' : '存在不同版本，已保留冲突副本');
     }
     // Keep a local deletion local. This version intentionally does not publish tombstones.
-    if (!bytes && baseline) { result.skipped++; issue(path, '本机已删除，保持删除状态'); continue; }
+    if (!bytes && baseline) { result.skipped++; issue(path, '本机已删除，保持删除状态'); options.plan?.push({ path, action: '跳过' }); continue; }
     if (digest !== winner.hash) {
+      options.plan?.push({ path, action: '下载' });
+      if (options.preview) { result.downloaded++; continue; }
       const incoming = await getBlob(winner.hash);
       if (bytes && digest) await local.preserve(`_TriSync/backups/${digest}/${path}`, bytes);
       if (!await local.replace(path, incoming, digest)) { result.skipped++; issue(path, '文件正在编辑，或附件新版本需手动替换'); continue; }
       result.downloaded++;
     }
-    Object.defineProperty(state, path, { value: { hash: winner.hash, heads: current.map(r => r.id) }, enumerable: true, configurable: true, writable: true });
-    await save();
+    if (!options.preview) {
+      Object.defineProperty(state, path, { value: { hash: winner.hash, heads: current.map(r => r.id) }, enumerable: true, configurable: true, writable: true });
+      await save();
+    }
   }
   onProgress({ phase: 'files', current: paths.length, total: paths.length });
   return result;

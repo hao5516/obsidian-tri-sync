@@ -8,6 +8,7 @@ export interface Settings {
   provider: 'webdav' | 's3' | 'baidu'; endpoint: string; folder: string;
   username: string; password: string; region: string; accessKey: string; secretKey: string;
   baiduToken: string; baiduFolder: string; interval: number; auto: boolean; maxMB: number;
+  exclude?: string; paused?: boolean;
 }
 export const defaults: Settings = { provider: 'webdav', endpoint: '', folder: 'tri-sync', username: '', password: '', region: 'us-east-1', accessKey: '', secretKey: '', baiduToken: '', baiduFolder: '/apps/你的应用名/tri-sync', interval: 300, auto: false, maxMB: 20 };
 export const buffer = (b: Uint8Array): ArrayBuffer => Uint8Array.from(b).buffer;

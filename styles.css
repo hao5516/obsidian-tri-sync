@@ -49,3 +49,9 @@
   .tri-sync-config .setting-item-control { width: 100%; justify-content: flex-start; }
   .tri-sync-services { gap: 6px; }
 }
+.tri-sync-exclusions { padding: 16px 0; }
+.tri-sync-exclusions label { font-weight: 600; }
+.tri-sync-exclusions textarea { width: 100%; resize: vertical; min-height: 100px; font: inherit; padding: 12px; border-radius: 8px; color: var(--text-normal); background: var(--background-primary); border: 1px solid var(--background-modifier-border); }
+.tri-sync-plan { max-height: 45vh; overflow: auto; margin: 16px 0; }
+.tri-sync-plan-row { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--background-modifier-border); overflow-wrap: anywhere; }
+.tri-sync-plan-row .tri-sync-badge { flex-shrink: 0; margin: 0; }
